@@ -1,0 +1,23 @@
+# Copy to config/risk.toml to tighten limits. Values can only be made STRICTER than the
+# hard bounds in src/papertrader/risk/limits.py; a looser value stops the system from starting.
+# Percentages are fractions of account equity (0.005 = 0.5 %).
+[risk]
+risk_per_trade_pct = 0.005
+max_position_pct = 0.10
+max_gross_exposure_pct = 0.50
+max_positions = 5
+max_entries_per_strategy_per_day = 3
+max_orders_per_day = 20
+daily_loss_halt_pct = 0.02
+daily_loss_flatten_pct = 0.03
+max_drawdown_pct = 0.10
+min_price = 5.0
+min_avg_dollar_volume = 20000000
+entries_start_after_open_min = 15
+entries_stop_before_close_min = 30
+flat_before_close_min = 5
+max_bar_age_s = 120
+max_missing_bars_30m = 3
+max_cross_source_deviation_pct = 0.01
+data_recovery_min = 10
+max_consecutive_broker_failures = 3
