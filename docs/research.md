@@ -1,0 +1,59 @@
+# Research workflow
+
+Strategies are promoted to paper trading only when every gate passes. Expect most
+hypotheses to fail; a failure report is a useful result.
+
+## 1. Download data (once, then incrementally)
+
+Needs paper keys in `ALPACA_PAPER_API_KEY` / `ALPACA_PAPER_API_SECRET` (see `.env.example`).
+
+```bash
+python -m papertrader.research.cli fetch --symbols SPY QQQ IWM AAPL MSFT NVDA \
+    --start 2016-01-01 --end 2026-11-30 --data-dir var/data --feed sip
+```
+
+Bars are cached as Parquet under `var/data/sip/1Min/<SYMBOL>/<YYYY-MM>.parquet` and the
+market calendar in `var/data/calendar.json`. Months already cached are skipped.
+Use `--feed iex` for a second cache that matches what the free live feed sees.
+
+## 2. Validate a strategy
+
+```bash
+python -m papertrader.research.cli validate --strategy orb --symbols SPY QQQ IWM \
+    --start 2016-01-01 --end 2026-11-30 --grid target_r=1,2 --report reports/orb-v1.md
+```
+
+This runs, without touching the final 12 months:
+
+| Step | What it checks |
+| --- | --- |
+| Walk-forward | 252-session train / 63-session test windows; parameters picked on train only |
+| Out-of-sample trades | at least 100 |
+| Deflated Sharpe ratio | at least 0.95, counting every parameter set ever tried for that strategy |
+| Random-entry baseline | same trades, random timing; p-value below 0.05 |
+| Cost stress | still profitable at 2x costs |
+| Parameter robustness | still profitable with each parameter moved 20% either way |
+
+When all of those pass, run once more with `--open-holdout`. The holdout can be opened
+once per strategy version; the registry refuses a second look. Changing the strategy
+means bumping its `version`, which resets nothing else: trial counts keep growing.
+
+Every run is recorded in `var/data/experiments.sqlite3` with the git commit, parameters,
+data hash, dates, seed and metrics.
+
+## Timing rules in the backtester
+
+- Strategies see closed bars only (read-only arrays).
+- Entries fill at the next bar's open plus slippage, never at the signal price.
+- If one bar touches both the stop and the target, the stop is assumed first.
+- A bar that gaps through a stop fills at its open.
+- Everything is closed from 15:55 ET (13:55 on early closes). Nothing is held overnight.
+
+## Known limits
+
+- Survivorship bias: the symbol list is today's. Keep to liquid ETFs and large caps
+  and treat single-stock results as optimistic.
+- Fee rates in `backtest/costs.py` are defaults; slippage dominates them.
+- Speed: about 1 second per symbol-year per run on a laptop. The random-entry baseline
+  multiplies that by `--random-samples`; use fewer samples for exploration and 100 or
+  more for a promotion decision.
