@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+build/
+dist/
+.env
+.env.*
+!.env.example
+var/
+*.sqlite3
+*.sqlite3-*
+data/cache/
+KILL
