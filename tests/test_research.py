@@ -236,3 +236,17 @@ def test_suspicious_moves_flags_unadjusted_split():
     df = pd.concat(days)
     flags = suspicious_moves(df, cal.sessions)
     assert flags == [{"date": "2025-01-08", "kind": "overnight", "move": -0.5}]
+
+
+def test_parallel_validation_matches_sequential(tmp_path):
+    cal = synth.calendar(dt.date(2024, 7, 1), dt.date(2025, 6, 30))
+    frames = synth.random_walk(cal, seed=21, vol=0.0012)
+    out = []
+    for workers in (1, 2):
+        cfg = ValidationConfig(holdout_months=2, wf_train_sessions=40, wf_test_sessions=40, min_oos_trades=30,
+                               random_samples=3, workers=workers)
+        v = Validator(STRATEGIES["orb"], ["AAA"], frames, cal, registry=Registry(tmp_path / f"r{workers}.sqlite3"),
+                      data_hash="x", param_grid={"target_r": [1.0, 2.0]}, config=cfg, asset_classes={"AAA": "etf"})
+        r = v.run(cal.sessions[0].date, cal.sessions[-1].date)
+        out.append(([(g.name, g.passed, str(g.value)) for g in r.gates], r.oos.as_dict(), [w.params for w in r.windows]))
+    assert out[0] == out[1]

@@ -54,6 +54,7 @@ data hash, dates, seed and metrics.
 - Survivorship bias: the symbol list is today's. Keep to liquid ETFs and large caps
   and treat single-stock results as optimistic.
 - Fee rates in `backtest/costs.py` are defaults; slippage dominates them.
-- Speed: about 1 second per symbol-year per run on a laptop. The random-entry baseline
+- Speed: about 1 second per symbol-year per run on a laptop, spread over `--workers` processes
+  (default up to 4; each holds a copy of the bars in memory). The random-entry baseline
   multiplies that by `--random-samples`; use fewer samples for exploration and 100 or
   more for a promotion decision.

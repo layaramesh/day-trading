@@ -30,6 +30,41 @@ from .stats import bootstrap_p_value, deflated_sharpe
 
 
 @dataclass(frozen=True)
+class RunSpec:
+    """One backtest, described by data only, so it can run in another process."""
+    strategy_cls: type
+    symbols: tuple[str, ...]
+    params: tuple[tuple[str, Any], ...]
+    start: dt.date
+    end: dt.date
+    cost_mult: float = 1.0
+    kind: str = "backtest"
+    seed: int | None = None
+    schedule: dict | None = None   # set for the random-entry baseline
+
+    def strategy(self) -> Strategy:
+        if self.schedule is not None:
+            return RandomEntry(list(self.symbols), self.schedule)
+        return self.strategy_cls(list(self.symbols), **dict(self.params))
+
+
+_WORKER: dict = {}
+
+
+def _init_worker(frames, calendar, limits, costs, asset_classes, equity0) -> None:
+    _WORKER.update(frames=frames, calendar=calendar, limits=limits, costs=costs, asset_classes=asset_classes, equity0=equity0)
+
+
+def _run_spec(spec: RunSpec, ctx: dict | None = None) -> tuple[BacktestResult, Metrics]:
+    c = ctx or _WORKER
+    bt = Backtester([spec.strategy()], c["frames"], c["calendar"], limits=c["limits"], costs=c["costs"].scaled(spec.cost_mult),
+                    starting_equity=c["equity0"], asset_classes=c["asset_classes"])
+    res = bt.run(spec.start, spec.end)
+    res.decisions = []  # not needed for validation; keeps results small between processes
+    return res, compute(res, c["equity0"])
+
+
+@dataclass(frozen=True)
 class ValidationConfig:
     holdout_months: int = 12
     wf_train_sessions: int = 252
@@ -44,6 +79,7 @@ class ValidationConfig:
     param_shift: float = 0.20
     max_dd_share_of_limit: float = 0.5
     seed: int = 7
+    workers: int = 1                 # processes for independent backtests; each holds a copy of the bars in memory
 
 
 @dataclass
@@ -128,63 +164,88 @@ class Validator:
         self.grid = [dict(zip(param_grid, combo)) for combo in itertools.product(*param_grid.values())] if param_grid else [{}]
         self.cfg = config or ValidationConfig()
         self.progress = progress or (lambda msg: None)
+        self._pool = None
 
     # ------------------------------------------------------------------ building blocks
+    def spec(self, params: dict, start: dt.date, end: dt.date, *, cost_mult: float = 1.0, kind: str = "backtest",
+             seed: int | None = None, schedule: dict | None = None) -> RunSpec:
+        return RunSpec(self.cls, tuple(self.symbols), tuple(sorted(params.items())), start, end, cost_mult, kind, seed, schedule)
+
+    def run_many(self, specs: Sequence[RunSpec]) -> list[tuple[BacktestResult, Metrics]]:
+        """Run independent backtests, in parallel when ``workers`` > 1, and record each in the registry."""
+        if self.cfg.workers > 1 and len(specs) > 1:
+            if self._pool is None:
+                import concurrent.futures as cf
+                import multiprocessing as mp
+                self._pool = cf.ProcessPoolExecutor(
+                    max_workers=self.cfg.workers, mp_context=mp.get_context("spawn"), initializer=_init_worker,
+                    initargs=(self.frames, self.calendar, self.limits, self.costs, self.asset_classes, self.equity0))
+            out = list(self._pool.map(_run_spec, specs, chunksize=max(1, len(specs) // (self.cfg.workers * 8))))
+        else:
+            ctx = dict(frames=self.frames, calendar=self.calendar, limits=self.limits, costs=self.costs,
+                       asset_classes=self.asset_classes, equity0=self.equity0)
+            out = [_run_spec(sp, ctx) for sp in specs]
+        for sp, (_, m) in zip(specs, out):
+            strat = sp.strategy()
+            self.registry.record(kind=sp.kind, strategy_id=strat.id, strategy_version=strat.version, params=strat.params,
+                                 symbols=self.symbols, data_hash=self.data_hash, start=sp.start, end=sp.end,
+                                 metrics=m.as_dict(), cost_multiplier=sp.cost_mult, seed=sp.seed)
+        return out
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown()
+            self._pool = None
+
     def backtest(self, params: dict, start: dt.date, end: dt.date, *, cost_mult: float = 1.0,
-                 strategy: Strategy | None = None, kind: str = "backtest", seed: int | None = None) -> tuple[BacktestResult, Metrics]:
-        strat = strategy or self.cls(self.symbols, **params)
-        bt = Backtester([strat], self.frames, self.calendar, limits=self.limits, costs=self.costs.scaled(cost_mult),
-                        starting_equity=self.equity0, asset_classes=self.asset_classes)
-        res = bt.run(start, end)
-        m = compute(res, self.equity0)
-        self.registry.record(kind=kind, strategy_id=strat.id, strategy_version=strat.version, params=strat.params,
-                             symbols=self.symbols, data_hash=self.data_hash, start=start, end=end, metrics=m.as_dict(),
-                             cost_multiplier=cost_mult, seed=seed)
-        return res, m
+                 kind: str = "backtest", seed: int | None = None) -> tuple[BacktestResult, Metrics]:
+        return self.run_many([self.spec(params, start, end, cost_mult=cost_mult, kind=kind, seed=seed)])[0]
 
     def walk_forward(self, sessions: Sequence[Session]) -> tuple[list[WindowResult], list[BacktestResult]]:
+        splits = walk_forward_windows(sessions, self.cfg.wf_train_sessions, self.cfg.wf_test_sessions)
+        best = [self.grid[0]] * len(splits)
+        if len(self.grid) > 1:
+            specs = [self.spec(p, tr[0].date, tr[-1].date, kind="wf-train") for tr, _ in splits for p in self.grid]
+            scores = [m.sharpe if m.trades else -math.inf for _, m in self.run_many(specs)]
+            g = len(self.grid)
+            best = [self.grid[int(np.argmax(scores[k * g:(k + 1) * g]))] for k in range(len(splits))]
+        tests = self.run_many([self.spec(best[k], te[0].date, te[-1].date, kind="wf-test") for k, (_, te) in enumerate(splits)])
         windows, oos_results = [], []
-        for train, test in walk_forward_windows(sessions, self.cfg.wf_train_sessions, self.cfg.wf_test_sessions):
-            best, best_score = self.grid[0], -math.inf
-            if len(self.grid) > 1:
-                for params in self.grid:
-                    _, m = self.backtest(params, train[0].date, train[-1].date, kind="wf-train")
-                    score = m.sharpe if m.trades else -math.inf
-                    if score > best_score:
-                        best, best_score = params, score
-            res, m = self.backtest(best, test[0].date, test[-1].date, kind="wf-test")
-            windows.append(WindowResult((train[0].date, train[-1].date), (test[0].date, test[-1].date), best, m))
+        for k, ((tr, te), (res, m)) in enumerate(zip(splits, tests)):
+            windows.append(WindowResult((tr[0].date, tr[-1].date), (te[0].date, te[-1].date), best[k], m))
             oos_results.append(res)
-            self.progress(f"window {test[0].date}..{test[-1].date}: {m.trades} trades, Sharpe {m.sharpe:.2f}")
+            self.progress(f"window {te[0].date}..{te[-1].date}: {m.trades} trades, Sharpe {m.sharpe:.2f}")
         self.registry.add_trials(self.cls.id, len(self.grid))
         return windows, oos_results
 
-    def over_windows(self, windows: Sequence[WindowResult], make: Callable[[int, WindowResult], Strategy], *,
-                     cost_mult: float = 1.0, kind: str, seed: int | None = None) -> Metrics:
-        """Run once per out-of-sample window, each on a fresh account, exactly like the walk-forward itself.
+    def over_windows_many(self, groups: Sequence[list[RunSpec]]) -> list[Metrics]:
+        """Each group is one spec per out-of-sample window, each on a fresh account (like the walk-forward).
 
-        Running one long continuous test instead would let the drawdown suspension end it early,
-        which makes it incomparable with the strategy's own walk-forward result.
+        One long continuous test instead would let the drawdown suspension end it early, which
+        would make it incomparable with the strategy's own walk-forward result.
         """
-        results = []
-        for k, w in enumerate(windows):
-            res, _ = self.backtest({}, w.test[0], w.test[1], strategy=make(k, w), cost_mult=cost_mult, kind=kind, seed=seed)
-            results.append(res)
-        return compute(combine(results, self.equity0), self.equity0)
+        flat = [sp for g in groups for sp in g]
+        results = self.run_many(flat)
+        out, i = [], 0
+        for g in groups:
+            chunk = [r for r, _ in results[i:i + len(g)]]
+            i += len(g)
+            out.append(compute(combine(chunk, self.equity0), self.equity0))
+        return out
 
     def random_baseline(self, windows: Sequence[WindowResult], oos_results: Sequence[BacktestResult]) -> np.ndarray:
         entry_start = self.limits.entries_start_after_open_min
         entry_end = 390 - self.limits.entries_stop_before_close_min
-        sharpes = []
+        groups = []
         for k in range(self.cfg.random_samples):
             seed = self.cfg.seed + k
-
-            def make(i, w, seed=seed):
+            group = []
+            for i, w in enumerate(windows):
                 sessions = self.calendar.between(*w.test)
                 sched = make_schedule(oos_results[i].trades, sessions, (entry_start, entry_end), seed * 1000 + i)
-                return RandomEntry(self.symbols, sched)
-            sharpes.append(self.over_windows(windows, make, kind="random-baseline", seed=seed).sharpe)
-        return np.asarray(sharpes)
+                group.append(self.spec({}, w.test[0], w.test[1], kind="random-baseline", seed=seed, schedule=sched))
+            groups.append(group)
+        return np.asarray([m.sharpe for m in self.over_windows_many(groups)])
 
     def shifted_values(self, name: str, value: Any) -> list[tuple[float, Any]]:
         """Values for the robustness check: +-param_shift, kept inside the strategy's bounds.
@@ -211,21 +272,28 @@ class Validator:
         return out
 
     def parameter_robustness(self, windows: Sequence[WindowResult]) -> list[tuple[str, Any, float]]:
-        out = []
-        names = {n for w in windows for n in {**self.cls.default_params(), **w.params}}
-        for name in sorted(names):
+        names = sorted({n for w in windows for n in {**self.cls.default_params(), **w.params}})
+        labels, groups = [], []
+        for name in names:
             ref = {**self.cls.default_params(), **windows[-1].params}[name]
             for factor, _ in self.shifted_values(name, ref):
-                def make(i, w, name=name, factor=factor):
+                group = []
+                for w in windows:
                     params = {**self.cls.default_params(), **w.params}
                     moved = dict(self.shifted_values(name, params[name])).get(factor, params[name])
-                    return self.cls(self.symbols, **{**w.params, name: moved})
-                m = self.over_windows(windows, make, kind="param-shift")
-                out.append((name, factor, m.total_return))
-        return out
+                    group.append(self.spec({**w.params, name: moved}, w.test[0], w.test[1], kind="param-shift"))
+                labels.append((name, factor))
+                groups.append(group)
+        return [(n, f, m.total_return) for (n, f), m in zip(labels, self.over_windows_many(groups))]
 
     # ------------------------------------------------------------------ the full validation
     def run(self, start: dt.date, end: dt.date, *, open_holdout: bool = False) -> ValidationReport:
+        try:
+            return self._run(start, end, open_holdout=open_holdout)
+        finally:
+            self.close()
+
+    def _run(self, start: dt.date, end: dt.date, *, open_holdout: bool = False) -> ValidationReport:
         sessions = self.calendar.between(start, end)
         dev, holdout = split_holdout(sessions, self.cfg.holdout_months)
         windows, oos_results = self.walk_forward(dev)
@@ -265,8 +333,8 @@ class Validator:
 
         chosen = windows[-1].params
         self.progress("cost stress")
-        stressed = self.over_windows(windows, lambda i, w: self.cls(self.symbols, **w.params),
-                                     cost_mult=cfg.cost_stress, kind="cost-stress")
+        stressed = self.over_windows_many([[self.spec(w.params, w.test[0], w.test[1], cost_mult=cfg.cost_stress,
+                                                      kind="cost-stress") for w in windows]])[0]
         gates.append(Gate(f"profitable at {cfg.cost_stress:g}x costs", stressed.total_return > 0,
                           f"{stressed.total_return:.2%}", "> 0"))
 

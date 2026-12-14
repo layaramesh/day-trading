@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -88,7 +89,7 @@ def cmd_validate(a) -> dict:
     v = Validator(cls, a.symbols, frames, cal, registry=reg, data_hash=data_hash(frames), limits=load_limits(a.risk_config),
                   asset_classes={s: ("etf" if s in KNOWN_ETFS else "stock") for s in frames},
                   param_grid=_parse_grid(a.grid) or None,
-                  config=ValidationConfig(random_samples=a.random_samples, wf_train_sessions=a.train_sessions,
+                  config=ValidationConfig(random_samples=a.random_samples, workers=a.workers, wf_train_sessions=a.train_sessions,
                                           wf_test_sessions=a.test_sessions, holdout_months=a.holdout_months),
                   progress=lambda msg: print(msg, file=sys.stderr))
     report = v.run(a.start, a.end, open_holdout=a.open_holdout)
@@ -132,6 +133,8 @@ def main(argv=None) -> int:
     v.add_argument("--grid", nargs="*", help="param=v1,v2 ...")
     v.add_argument("--risk-config", default=None)
     v.add_argument("--random-samples", type=int, default=100)
+    v.add_argument("--workers", type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)),
+                   help="parallel processes; each holds the bars in memory (default: up to 4)")
     v.add_argument("--train-sessions", type=int, default=252)
     v.add_argument("--test-sessions", type=int, default=63)
     v.add_argument("--holdout-months", type=int, default=12)
