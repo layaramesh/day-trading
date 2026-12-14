@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..backtest.metrics import TRADING_DAYS
-from ..data.bars import ParquetBarCache, data_hash, load_frames
+from ..data.bars import ParquetBarCache, data_hash, load_frames, suspicious_moves
 from ..data.calendar import MarketCalendar
 from ..risk.limits import load_limits
 from ..strategies.registry import STRATEGIES
@@ -106,10 +106,21 @@ def cmd_validate(a) -> dict:
             "oos": report.oos.as_dict(), "report": a.report}
 
 
+def cmd_check_data(a) -> dict:
+    cal = MarketCalendar.load(Path(a.data_dir) / "calendar.json")
+    cache = ParquetBarCache(a.data_dir, a.feed)
+    sessions = cal.between(a.start, a.end)
+    out = {}
+    for sym in a.symbols:
+        df = cache.read(sym, pd.Timestamp(a.start, tz="UTC"), pd.Timestamp(a.end + dt.timedelta(days=1), tz="UTC"))
+        out[sym] = suspicious_moves(df, sessions)
+    return {"flags": out, "note": "each flag needs a manual check against an independent source"}
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="papertrader.research")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("fetch", "validate"):
+    for name in ("fetch", "validate", "check-data"):
         s = sub.add_parser(name)
         s.add_argument("--symbols", nargs="+", required=True)
         s.add_argument("--start", type=dt.date.fromisoformat, required=True)
@@ -128,7 +139,7 @@ def main(argv=None) -> int:
     v.add_argument("--report", default=None)
     a = p.parse_args(argv)
     try:
-        out = cmd_fetch(a) if a.cmd == "fetch" else cmd_validate(a)
+        out = {"fetch": cmd_fetch, "validate": cmd_validate, "check-data": cmd_check_data}[a.cmd](a)
     except (HoldoutAlreadyUsed, PaperOnlyViolation, FileNotFoundError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 2

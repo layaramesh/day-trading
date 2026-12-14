@@ -95,3 +95,28 @@ class ParquetBarCache:
 
 def load_frames(cache: ParquetBarCache, symbols: Iterable[str], start: pd.Timestamp, end: pd.Timestamp) -> dict[str, pd.DataFrame]:
     return {s: validate_bars(cache.read(s, start, end), s) for s in symbols}
+
+
+def suspicious_moves(df: pd.DataFrame, calendar_sessions, *, overnight: float = 0.15, one_minute: float = 0.08) -> list[dict]:
+    """Flag price moves big enough to be data errors (missed split/dividend adjustments, bad prints).
+
+    Returns overnight gaps (session open vs prior session close) above ``overnight`` and single
+    regular-session minutes moving more than ``one_minute``. Real events can trigger this too;
+    each flag needs a manual check before the data is trusted.
+    """
+    flags = []
+    prev_close = None
+    for s in calendar_sessions:
+        day = df[(df.index >= s.open) & (df.index < s.close)]
+        if day.empty:
+            continue
+        if prev_close is not None:
+            gap = day["open"].iloc[0] / prev_close - 1
+            if abs(gap) > overnight:
+                flags.append({"date": s.date.isoformat(), "kind": "overnight", "move": round(float(gap), 4)})
+        moves = (day["close"] / day["open"] - 1).abs()
+        big = moves[moves > one_minute]
+        for ts, mv in big.items():
+            flags.append({"date": s.date.isoformat(), "kind": "one_minute", "time": ts.isoformat(), "move": round(float(mv), 4)})
+        prev_close = float(day["close"].iloc[-1])
+    return flags

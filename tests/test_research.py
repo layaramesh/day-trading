@@ -187,3 +187,52 @@ def test_too_few_random_samples_cannot_pass(tmp_path):
     gate = next(g for g in report.gates if "random entry" in g.name)
     assert gate.passed is False and "only 3 samples" in str(gate.value)
     assert any("parameters moved" in n and "target_r" in n for n in report.notes)
+
+
+# ---------------------------------------------------------------- ETF strategies and data checks
+def _gap_setup(gap_open, day_closes, prev_trend_up=True):
+    from test_backtest_engine import flat_history
+    cal = synth.calendar(dt.date(2025, 1, 6), dt.date(2025, 3, 31))
+    warm, test = cal.sessions[:25], cal.sessions[25]
+    hist = []
+    for k, s in enumerate(warm):
+        px = 90 + k * 0.4 if prev_trend_up else 110 - k * 0.4
+        hist.append(synth.scripted_day(s, [px] * 390))
+    prev = 90 + 24 * 0.4 if prev_trend_up else 110 - 24 * 0.4
+    opens = [prev * (1 + gap_open)] + list(day_closes[:-1])
+    day = synth.scripted_day(test, day_closes, opens=opens)
+    return cal, {"AAA": pd.concat(hist + [day])}, test, prev
+
+
+def test_gap_reversal_targets_the_prior_close():
+    from papertrader.backtest.engine import Backtester
+    from papertrader.strategies.gap_reversal import GapReversal
+    prev = 99.6
+    closes = [prev * 0.99] * 60 + [prev * 1.001] * 330
+    cal, frames, day, prev = _gap_setup(-0.01, closes)
+    bt = Backtester([GapReversal(["AAA"])], frames, cal, asset_classes={"AAA": "etf"})
+    res = bt.run(day.date, day.date)
+    assert len(res.trades) == 1
+    t = res.trades[0]
+    assert t.exit_reason == "target" and t.exit_price == pytest.approx(prev)
+
+
+def test_gap_reversal_respects_trend_filter():
+    from papertrader.backtest.engine import Backtester
+    from papertrader.strategies.gap_reversal import GapReversal
+    prev = 110 - 24 * 0.4
+    closes = [prev * 0.99] * 390
+    cal, frames, day, _ = _gap_setup(-0.01, closes, prev_trend_up=False)
+    res = Backtester([GapReversal(["AAA"])], frames, cal, asset_classes={"AAA": "etf"}).run(day.date, day.date)
+    assert res.trades == []
+    res = Backtester([GapReversal(["AAA"], require_uptrend=False)], frames, cal, asset_classes={"AAA": "etf"}).run(day.date, day.date)
+    assert len(res.trades) == 1
+
+
+def test_suspicious_moves_flags_unadjusted_split():
+    from papertrader.data.bars import suspicious_moves
+    cal = synth.calendar(dt.date(2025, 1, 6), dt.date(2025, 1, 10))
+    days = [synth.scripted_day(s, [100.0 if k < 2 else 50.0] * 390) for k, s in enumerate(cal.sessions)]
+    df = pd.concat(days)
+    flags = suspicious_moves(df, cal.sessions)
+    assert flags == [{"date": "2025-01-08", "kind": "overnight", "move": -0.5}]
