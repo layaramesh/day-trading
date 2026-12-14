@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY,
     ts TEXT NOT NULL,
-    kind TEXT NOT NULL,              -- signal | risk | action | note
+    kind TEXT NOT NULL,              -- signal | risk | action | time_stop | note
     strategy_id TEXT, strategy_version TEXT, symbol TEXT,
     approved INTEGER,
     reasons TEXT NOT NULL DEFAULT '[]',
@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS orders (
     strategy_id TEXT NOT NULL, strategy_version TEXT NOT NULL,
     symbol TEXT NOT NULL, side TEXT NOT NULL, qty INTEGER NOT NULL CHECK (qty > 0),
     order_type TEXT NOT NULL, limit_price REAL, stop_price REAL, take_profit REAL,
+    exit_by TEXT,                    -- time stop for an entry (ISO time), NULL = none
     status TEXT NOT NULL,            -- intent | submitted | accepted | partially_filled | filled | canceled | rejected | expired
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     trading_day TEXT NOT NULL
@@ -82,6 +83,9 @@ class Journal:
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(orders)")}
+        if "exit_by" not in cols:  # journals created before time stops existed
+            self.conn.execute("ALTER TABLE orders ADD COLUMN exit_by TEXT")
         self.conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
@@ -114,7 +118,8 @@ class Journal:
     def insert_order(self, *, client_order_id: str, strategy_id: str, strategy_version: str, symbol: str,
                      side: str, qty: int, order_type: str, trading_day: dt.date,
                      limit_price: float | None = None, stop_price: float | None = None,
-                     take_profit: float | None = None, status: str = "intent") -> None:
+                     take_profit: float | None = None, status: str = "intent",
+                     exit_by: dt.datetime | None = None) -> None:
         """Record an order BEFORE it is sent. A repeated client id raises DuplicateOrder."""
         if status not in ORDER_STATUSES:
             raise ValueError(status)
@@ -122,10 +127,11 @@ class Journal:
         try:
             self.conn.execute(
                 "INSERT INTO orders (client_order_id, strategy_id, strategy_version, symbol, side, qty, order_type,"
-                " limit_price, stop_price, take_profit, status, created_at, updated_at, trading_day)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " limit_price, stop_price, take_profit, status, created_at, updated_at, trading_day, exit_by)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (client_order_id, strategy_id, strategy_version, symbol, side, qty, order_type,
-                 limit_price, stop_price, take_profit, status, now, now, trading_day.isoformat()))
+                 limit_price, stop_price, take_profit, status, now, now, trading_day.isoformat(),
+                 exit_by.isoformat() if exit_by else None))
         except sqlite3.IntegrityError as exc:
             if "orders.client_order_id" in str(exc) or "UNIQUE" in str(exc):
                 raise DuplicateOrder(client_order_id) from exc
@@ -148,6 +154,14 @@ class Journal:
 
     def orders_on(self, day: dt.date) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM orders WHERE trading_day=? ORDER BY created_at", (day.isoformat(),)).fetchall()
+
+    def due_time_stops(self, day: dt.date, now: dt.datetime) -> list[sqlite3.Row]:
+        """Today's sent buy orders whose time stop has passed (latest per symbol)."""
+        rows = self.conn.execute(
+            "SELECT * FROM orders WHERE side='buy' AND trading_day=? AND exit_by IS NOT NULL"
+            " AND status NOT IN ('intent','rejected','canceled','expired') ORDER BY created_at", (day.isoformat(),)).fetchall()
+        latest = {r["symbol"]: r for r in rows}
+        return [r for r in latest.values() if dt.datetime.fromisoformat(r["exit_by"]) <= now]
 
     def open_orders(self) -> list[sqlite3.Row]:
         return self.conn.execute(

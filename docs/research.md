@@ -49,6 +49,21 @@ data hash, dates, seed and metrics.
 - A bar that gaps through a stop fills at its open.
 - Everything is closed from 15:55 ET (13:55 on early closes). Nothing is held overnight.
 
+- A signal's `exit_after_min` time stop counts from the fill bar. The live runner stores it on the
+  entry order (`exit_by`) and sends one market exit when it is due.
+
+## Strategy hypotheses
+
+| id | Idea | Status |
+|----|------|--------|
+| `orb`, `intraday_momentum`, `vwap_reversion`, `gap_continuation` (v1) | Generic intraday patterns | Failed 2026-12-14 |
+| `intraday_momentum` v2 | Late-day momentum on index ETFs with a volume filter | Failed 2026-12-14 |
+| `gap_reversal` v1 | Buy gap-downs in an uptrend, target the prior close | Walk-forward failed; checks pending |
+| `orb_inplay` v1 | Opening-range breakout only when opening volume is unusually high (Zarattini, Barbon & Aziz 2024) | Not yet validated |
+
+`orb_inplay` is weak on a 10-symbol list: the published version ranks thousands of stocks
+by relative volume each morning. A fair test needs a wider, survivorship-aware universe.
+
 ## Known limits
 
 - Survivorship bias: the symbol list is today's. Keep to liquid ETFs and large caps

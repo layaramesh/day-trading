@@ -108,14 +108,15 @@ class BuyAt(Strategy):
     id = "buy_at"
     version = "1"
 
-    def __init__(self, minute, symbols=("AAA",)):
+    def __init__(self, minute, symbols=("AAA",), exit_after_min=None):
         super().__init__(list(symbols))
         self.minute = minute
+        self.exit_after_min = exit_after_min
 
     def on_bar(self, ctx):
         if ctx.minute == self.minute:
             c = ctx.day("AAA").last_close()
-            return [Signal("AAA", stop=c * 0.99)]
+            return [Signal("AAA", stop=c * 0.95, exit_after_min=self.exit_after_min)]
         return []
 
 
@@ -214,3 +215,26 @@ def test_tradectl_round_trip(tmp_path, capsys):
     assert [a["code"] for a in alerts][:2] == ["paused", "resumed"]
     rep = run("report", "daily")[1]
     assert "State now: killed" in rep["markdown"]
+
+
+def test_runner_time_stop_exits_once(tmp_path):
+    runner, broker, journal, reports, day = _replay(tmp_path, strategy=BuyAt(40, exit_after_min=30), minutes=120)
+    sells = journal.conn.execute("SELECT * FROM orders WHERE side='sell'").fetchall()
+    assert len(sells) == 1
+    assert broker.positions() == {}
+    d = journal.conn.execute("SELECT ts FROM decisions WHERE kind='time_stop'").fetchall()
+    assert len(d) == 1
+    assert dt.datetime.fromisoformat(d[0]["ts"]) == day.open + dt.timedelta(minutes=41 + 31)
+
+
+def test_journal_migrates_old_orders_table(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE orders (client_order_id TEXT PRIMARY KEY, broker_order_id TEXT UNIQUE, strategy_id TEXT NOT NULL,"
+                " strategy_version TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, qty INTEGER NOT NULL,"
+                " order_type TEXT NOT NULL, limit_price REAL, stop_price REAL, take_profit REAL, status TEXT NOT NULL,"
+                " created_at TEXT NOT NULL, updated_at TEXT NOT NULL, trading_day TEXT NOT NULL)")
+    con.commit(); con.close()
+    j = Journal(path)
+    assert "exit_by" in {r[1] for r in j.conn.execute("PRAGMA table_info(orders)")}

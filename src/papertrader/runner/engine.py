@@ -170,7 +170,20 @@ class Runner:
         if action != Action.NONE:
             return TickReport(now, True, health.healthy, broker_ok, action.value, notes=tuple(notes + list(why)))
 
-        # 5) strategies
+        # 5) time stops (strategy-requested exits), before any new entries
+        pending_sells = {r["symbol"] for r in self.journal.open_orders() if r["side"] == "sell"}
+        for row in self.journal.due_time_stops(session.date, now):
+            pos = positions.get(row["symbol"])
+            if pos is None or pos.qty <= 0 or row["symbol"] in pending_sells:
+                continue
+            self.journal.record_decision("time_stop", ts=now, strategy_id=row["strategy_id"],
+                                         strategy_version=row["strategy_version"], symbol=row["symbol"], approved=True,
+                                         reasons=[f"time stop at {row['exit_by']}"], payload={"qty": pos.qty})
+            if not self.shadow:
+                self.om.exit_position(row["symbol"], pos.qty, "time", now, row["strategy_id"], row["strategy_version"])
+            notes.append(f"time stop: {row['symbol']}")
+
+        # 6) strategies
         _, end, _ = session_times(self.risk.limits, session.open, session.close)
         if now >= end:
             return TickReport(now, True, health.healthy, broker_ok, notes=tuple(notes))
@@ -206,6 +219,8 @@ class Runner:
                                              payload={"qty": d.qty, "stop": sig.stop, "target": sig.target,
                                                       "price": price, "tag": sig.tag, "shadow": self.shadow})
                 if d.approved and not self.shadow:
-                    res = self.om.place_entry(intent, d, session.date)
+                    # the entry fills at the next bar; the backtester counts the time stop from that bar
+                    exit_by = now + (sig.exit_after_min + 1) * MIN if sig.exit_after_min else None
+                    res = self.om.place_entry(intent, d, session.date, exit_by=exit_by)
                     sent += int(res.ok)
         return TickReport(now, True, health.healthy, broker_ok, signals=signals, orders_sent=sent, notes=tuple(notes))

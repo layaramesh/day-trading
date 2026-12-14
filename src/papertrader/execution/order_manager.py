@@ -70,7 +70,8 @@ class OrderManager:
         self.journal.update_order(cid, status=_status(order), broker_order_id=order.broker_id)
         return SubmitResult(True, cid, order, "sent")
 
-    def place_entry(self, intent: OrderIntent, decision: Decision, trading_day: dt.date) -> SubmitResult:
+    def place_entry(self, intent: OrderIntent, decision: Decision, trading_day: dt.date,
+                    exit_by: dt.datetime | None = None) -> SubmitResult:
         if not decision.approved or decision.qty < 1:
             raise ValueError("place_entry needs an approved decision")
         cid = intent.client_order_id
@@ -78,7 +79,7 @@ class OrderManager:
             self.journal.insert_order(client_order_id=cid, strategy_id=intent.strategy_id,
                                       strategy_version=intent.strategy_version, symbol=intent.symbol, side="buy",
                                       qty=decision.qty, order_type="market", trading_day=trading_day,
-                                      stop_price=intent.stop_price, take_profit=intent.take_profit)
+                                      stop_price=intent.stop_price, take_profit=intent.take_profit, exit_by=exit_by)
         except DuplicateOrder:
             return SubmitResult(False, cid, None, "duplicate: this signal was already ordered")
         return self._send(cid, lambda: self.broker.submit_entry(cid, intent.symbol, decision.qty,
