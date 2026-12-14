@@ -30,7 +30,7 @@ from ..execution.ids import client_order_id
 from ..risk.engine import (AccountState, Action, ControlState, Instrument, OrderIntent, Position, RiskEngine,
                            SessionTimes, Side)
 from ..risk.limits import RiskLimits, session_times
-from ..strategies.base import DailyHistory, DayBars, Signal, Strategy, StrategyContext
+from ..strategies.base import OPENING_MINUTES, DailyHistory, DayBars, Signal, Strategy, StrategyContext, opening_cumvol
 from .costs import CostModel
 
 MIN = dt.timedelta(minutes=1)
@@ -102,6 +102,13 @@ def _day_arrays(frames: Mapping[str, pd.DataFrame], session: Session) -> _Day:
     return _Day(n, out)
 
 
+def _history(cols: dict[str, list]) -> DailyHistory:
+    kw = {k: np.asarray(v, dtype=float) for k, v in cols.items() if k != "opening_volume"}
+    ov = cols.get("opening_volume") or []
+    kw["opening_volume"] = np.asarray(ov, dtype=float).reshape(-1, OPENING_MINUTES)
+    return DailyHistory(**kw)
+
+
 def _readonly(a: np.ndarray) -> np.ndarray:
     v = a.view()
     v.flags.writeable = False
@@ -129,7 +136,7 @@ class Backtester:
         trade_sessions = [s for s in sessions_all if s.date >= start]
         warm = [s for s in sessions_all if s.date < start][-warmup_sessions:]
 
-        daily: dict[str, dict[str, list[float]]] = {s: {k: [] for k in ("open", "high", "low", "close", "volume", "dollar_volume")}
+        daily: dict[str, dict[str, list[float]]] = {s: {k: [] for k in ("open", "high", "low", "close", "volume", "dollar_volume", "opening_volume")}
                                                     for s in self.frames}
         for s in warm:
             self._append_daily(daily, _day_arrays(self.frames, s))
@@ -148,7 +155,7 @@ class Backtester:
             if suspended_on is not None:
                 break
             day = _day_arrays(self.frames, session)
-            hist = {sym: DailyHistory(**{k: np.asarray(v, dtype=float) for k, v in cols.items()}) for sym, cols in daily.items()}
+            hist = {sym: _history(cols) for sym, cols in daily.items()}
             sess_times = SessionTimes(session.open, session.close)
             _, _, flat_by = session_times(self.risk.limits, session.open, session.close)
             open_utc = session.open.astimezone(UTC)
@@ -320,3 +327,4 @@ class Backtester:
             d["close"].append(a["close"][valid][-1])
             d["volume"].append(np.nansum(a["volume"]))
             d["dollar_volume"].append(float(np.nansum(a["close"][valid] * a["volume"][valid])))
+            d["opening_volume"].append(opening_cumvol(a["volume"]))

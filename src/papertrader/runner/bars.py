@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from ..data.calendar import MarketCalendar, Session
-from ..strategies.base import DailyHistory
+from ..strategies.base import OPENING_MINUTES, DailyHistory, opening_cumvol
 
 MIN = dt.timedelta(minutes=1)
 
@@ -27,14 +27,17 @@ class BarSource(Protocol):
 
 
 def daily_from_minutes(df: pd.DataFrame, sessions: list[Session]) -> DailyHistory:
-    rows = []
+    rows, opening = [], []
     for s in sessions:
         day = df[(df.index >= s.open) & (df.index < s.close)]
         if len(day):
             rows.append((day["open"].iloc[0], day["high"].max(), day["low"].min(), day["close"].iloc[-1],
                          day["volume"].sum(), float((day["close"] * day["volume"]).sum())))
+            grid = pd.date_range(s.open, periods=OPENING_MINUTES, freq="1min").tz_convert(df.index.tz)
+            opening.append(opening_cumvol(day["volume"].reindex(grid).to_numpy(dtype=float)))
     a = np.array(rows, dtype=float).reshape(-1, 6)
-    return DailyHistory(a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4], a[:, 5])
+    return DailyHistory(a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4], a[:, 5],
+                        opening_volume=np.array(opening, dtype=float).reshape(-1, OPENING_MINUTES))
 
 
 class ReplayBars:

@@ -19,6 +19,16 @@ import numpy as np
 
 from ..data.calendar import Session
 
+OPENING_MINUTES = 30
+
+
+def opening_cumvol(volume: np.ndarray) -> np.ndarray:
+    """Cumulative volume of the first OPENING_MINUTES minutes (missing bars count as 0)."""
+    v = np.zeros(OPENING_MINUTES)
+    head = np.nan_to_num(np.asarray(volume[:OPENING_MINUTES], dtype=float))
+    v[: len(head)] = head
+    return np.cumsum(v)
+
 
 @dataclass(frozen=True)
 class Signal:
@@ -56,6 +66,8 @@ class DailyHistory:
     close: np.ndarray
     volume: np.ndarray
     dollar_volume: np.ndarray
+    # cumulative volume over the first OPENING_MINUTES bars of each prior day, shape (days, OPENING_MINUTES)
+    opening_volume: np.ndarray = field(default_factory=lambda: np.zeros((0, OPENING_MINUTES)))
 
 
 @dataclass

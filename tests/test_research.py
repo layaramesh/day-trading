@@ -250,3 +250,38 @@ def test_parallel_validation_matches_sequential(tmp_path):
         r = v.run(cal.sessions[0].date, cal.sessions[-1].date)
         out.append(([(g.name, g.passed, str(g.value)) for g in r.gates], r.oos.as_dict(), [w.params for w in r.windows]))
     assert out[0] == out[1]
+
+
+def _inplay_setup(open_volume_mult):
+    cal = synth.calendar(dt.date(2025, 1, 6), dt.date(2025, 3, 31))
+    warm, test = cal.sessions[:25], cal.sessions[25]
+    hist = []
+    for k, s in enumerate(warm):
+        closes = [100.0 + (0.5 if m % 2 else -0.5) for m in range(390)]  # 1-point daily range
+        hist.append(synth.scripted_day(s, closes))
+    closes = [100.0 + 0.02 * m for m in range(5)] + [100.1] * 9 + [100.5] * 376
+    day = synth.scripted_day(test, closes)
+    day.iloc[:5, day.columns.get_loc("volume")] *= open_volume_mult
+    return cal, {"AAA": pd.concat(hist + [day])}, test
+
+
+@pytest.mark.parametrize("mult,expected", [(3.0, 1), (1.2, 0)])
+def test_orb_inplay_needs_relative_volume(mult, expected):
+    from papertrader.backtest.engine import Backtester
+    from papertrader.strategies.orb_inplay import OrbInPlay
+    cal, frames, day = _inplay_setup(mult)
+    res = Backtester([OrbInPlay(["AAA"])], frames, cal, asset_classes={"AAA": "etf"}).run(day.date, day.date)
+    assert len(res.trades) == expected
+    if expected:
+        t = res.trades[0]
+        assert t.stop == pytest.approx(100.5 - 0.1 * 1.0, abs=0.01)  # 0.1 x ATR(14) of 1.0
+        assert t.exit_reason == "flat"
+
+
+def test_daily_history_opening_volume_matches_runner():
+    from papertrader.runner.bars import daily_from_minutes
+    cal, frames, day = _inplay_setup(3.0)
+    h = daily_from_minutes(frames["AAA"], [day])
+    assert h.opening_volume.shape == (1, 30)
+    assert h.opening_volume[0, 4] == pytest.approx(5 * 300_000.0)
+    assert h.opening_volume[0, 29] == pytest.approx(5 * 300_000.0 + 25 * 100_000.0)
