@@ -18,6 +18,9 @@ dependencies = [
     "uvicorn==0.56.0",
 ]
 
+[project.scripts]
+tradectl = "papertrader.cli.tradectl:main"
+
 [project.optional-dependencies]
 dev = ["pytest==9.2.0", "hypothesis==6.173.2"]
 
