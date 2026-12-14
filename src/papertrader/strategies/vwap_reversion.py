@@ -21,6 +21,10 @@ class VwapReversion(Strategy):
     def default_params(cls):
         return {"warmup_min": 30, "dev_pct": 0.008, "stop_mult": 1.0, "max_hold_min": 60}
 
+    @classmethod
+    def param_bounds(cls):
+        return {"warmup_min": (5, 240), "dev_pct": (0.001, 0.05), "stop_mult": (0.25, 5.0), "max_hold_min": (5, 300)}
+
     def on_session_start(self, session):
         self._done: set[str] = set()
 

@@ -20,6 +20,10 @@ class OpeningRangeBreakout(Strategy):
     def default_params(cls):
         return {"range_min": 15, "stop": "mid", "target_r": 1.0, "min_range_pct": 0.002, "buffer_pct": 0.0}
 
+    @classmethod
+    def param_bounds(cls):
+        return {"range_min": (5, 120), "target_r": (0.25, 10.0), "min_range_pct": (0.0, 0.05), "buffer_pct": (0.0, 0.02)}
+
     def on_session_start(self, session):
         self._done: set[str] = set()
 

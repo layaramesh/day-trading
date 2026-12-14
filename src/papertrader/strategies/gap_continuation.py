@@ -22,6 +22,10 @@ class GapContinuation(Strategy):
     def default_params(cls):
         return {"gap_min": 0.01, "signal_minute": 15, "rel_volume_min": 2.0, "target_r": 2.0}
 
+    @classmethod
+    def param_bounds(cls):
+        return {"gap_min": (0.0, 0.2), "signal_minute": (14, 358), "rel_volume_min": (0.5, 20.0), "target_r": (0.25, 10.0)}
+
     def on_bar(self, ctx: StrategyContext) -> list[Signal]:
         p = self.params
         if ctx.minute != p["signal_minute"]:

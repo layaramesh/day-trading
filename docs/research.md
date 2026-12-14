@@ -30,9 +30,9 @@ This runs, without touching the final 12 months:
 | Walk-forward | 252-session train / 63-session test windows; parameters picked on train only |
 | Out-of-sample trades | at least 100 |
 | Deflated Sharpe ratio | at least 0.95, counting every parameter set ever tried for that strategy |
-| Random-entry baseline | same trades, random timing; p-value below 0.05 |
-| Cost stress | still profitable at 2x costs |
-| Parameter robustness | still profitable with each parameter moved 20% either way |
+| Random-entry baseline | same trades, random timing, run window by window like the strategy; p-value below 0.05 from at least 99 samples |
+| Cost stress | still profitable at 2x costs (window by window) |
+| Parameter robustness | still profitable with each parameter moved 20% either way, kept inside the strategy's bounds |
 
 When all of those pass, run once more with `--open-holdout`. The holdout can be opened
 once per strategy version; the registry refuses a second look. Changing the strategy

@@ -159,28 +159,68 @@ class Validator:
         self.registry.add_trials(self.cls.id, len(self.grid))
         return windows, oos_results
 
-    def random_baseline(self, trades, sessions: Sequence[Session]) -> np.ndarray:
+    def over_windows(self, windows: Sequence[WindowResult], make: Callable[[int, WindowResult], Strategy], *,
+                     cost_mult: float = 1.0, kind: str, seed: int | None = None) -> Metrics:
+        """Run once per out-of-sample window, each on a fresh account, exactly like the walk-forward itself.
+
+        Running one long continuous test instead would let the drawdown suspension end it early,
+        which makes it incomparable with the strategy's own walk-forward result.
+        """
+        results = []
+        for k, w in enumerate(windows):
+            res, _ = self.backtest({}, w.test[0], w.test[1], strategy=make(k, w), cost_mult=cost_mult, kind=kind, seed=seed)
+            results.append(res)
+        return compute(combine(results, self.equity0), self.equity0)
+
+    def random_baseline(self, windows: Sequence[WindowResult], oos_results: Sequence[BacktestResult]) -> np.ndarray:
         entry_start = self.limits.entries_start_after_open_min
         entry_end = 390 - self.limits.entries_stop_before_close_min
         sharpes = []
         for k in range(self.cfg.random_samples):
             seed = self.cfg.seed + k
-            sched = make_schedule(trades, list(sessions), (entry_start, entry_end), seed)
-            _, m = self.backtest({}, sessions[0].date, sessions[-1].date, strategy=RandomEntry(self.symbols, sched),
-                                 kind="random-baseline", seed=seed)
-            sharpes.append(m.sharpe)
+
+            def make(i, w, seed=seed):
+                sessions = self.calendar.between(*w.test)
+                sched = make_schedule(oos_results[i].trades, sessions, (entry_start, entry_end), seed * 1000 + i)
+                return RandomEntry(self.symbols, sched)
+            sharpes.append(self.over_windows(windows, make, kind="random-baseline", seed=seed).sharpe)
         return np.asarray(sharpes)
 
-    def parameter_robustness(self, params: dict, start: dt.date, end: dt.date) -> list[tuple[str, float, float]]:
+    def shifted_values(self, name: str, value: Any) -> list[tuple[float, Any]]:
+        """Values for the robustness check: +-param_shift, kept inside the strategy's bounds.
+
+        The type follows the strategy's default (so target_r=1 from the command line still moves
+        to 0.8 and 1.2), whole-number parameters move by at least 1, and a shift that the bounds
+        clip back to the original value is skipped.
+        """
+        default = self.cls.default_params().get(name, value)
+        if isinstance(default, bool) or not isinstance(default, (int, float)) or value == 0:
+            return []
+        lo, hi = self.cls.param_bounds().get(name, (-math.inf, math.inf))
         out = []
-        base = {**self.cls.default_params(), **params}
-        for name, value in base.items():
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value == 0:
-                continue
-            for factor in (1 - self.cfg.param_shift, 1 + self.cfg.param_shift):
-                shifted = value * factor
-                shifted = max(1, round(shifted)) if isinstance(value, int) else shifted
-                _, m = self.backtest({**params, name: shifted}, start, end, kind="param-shift")
+        for factor in (1 - self.cfg.param_shift, 1 + self.cfg.param_shift):
+            if isinstance(default, int):
+                shifted = round(value * factor)
+                if shifted == value:
+                    shifted = value + (1 if factor > 1 else -1)
+            else:
+                shifted = float(value) * factor
+            shifted = min(max(shifted, lo), hi)
+            if shifted != value:
+                out.append((factor, shifted))
+        return out
+
+    def parameter_robustness(self, windows: Sequence[WindowResult]) -> list[tuple[str, Any, float]]:
+        out = []
+        names = {n for w in windows for n in {**self.cls.default_params(), **w.params}}
+        for name in sorted(names):
+            ref = {**self.cls.default_params(), **windows[-1].params}[name]
+            for factor, _ in self.shifted_values(name, ref):
+                def make(i, w, name=name, factor=factor):
+                    params = {**self.cls.default_params(), **w.params}
+                    moved = dict(self.shifted_values(name, params[name])).get(factor, params[name])
+                    return self.cls(self.symbols, **{**w.params, name: moved})
+                m = self.over_windows(windows, make, kind="param-shift")
                 out.append((name, factor, m.total_return))
         return out
 
@@ -212,27 +252,31 @@ class Validator:
         gates.append(Gate("deflated Sharpe ratio", dsr >= cfg.dsr_confidence, round(dsr, 3),
                           f">= {cfg.dsr_confidence} ({trials} trials)"))
 
-        oos_start, oos_end = windows[0].test[0], windows[-1].test[1]
-        oos_sessions = self.calendar.between(oos_start, oos_end)
+        min_samples = math.ceil(1 / cfg.random_p_max) * 5 - 1  # 99 at p < 0.05: the smallest p-value must be well below the bar
         if oos.trades and cfg.random_samples > 0:
             self.progress("random-entry baseline")
-            samples = self.random_baseline(oos.trades, oos_sessions)
+            samples = self.random_baseline(windows, oos_results)
             p = bootstrap_p_value(oos_m.sharpe, samples)
-            gates.append(Gate("beats random entry (p-value)", p < cfg.random_p_max, round(p, 4), f"< {cfg.random_p_max}"))
+            enough = cfg.random_samples >= min_samples
+            value = round(p, 4) if enough else f"{p:.4f} from only {cfg.random_samples} samples (need {min_samples})"
+            gates.append(Gate("beats random entry (p-value)", p < cfg.random_p_max and enough, value, f"< {cfg.random_p_max}"))
         else:
             gates.append(Gate("beats random entry (p-value)", False, "no trades", f"< {cfg.random_p_max}"))
 
         chosen = windows[-1].params
         self.progress("cost stress")
-        _, stressed = self.backtest(chosen, oos_start, oos_end, cost_mult=cfg.cost_stress, kind="cost-stress")
+        stressed = self.over_windows(windows, lambda i, w: self.cls(self.symbols, **w.params),
+                                     cost_mult=cfg.cost_stress, kind="cost-stress")
         gates.append(Gate(f"profitable at {cfg.cost_stress:g}x costs", stressed.total_return > 0,
                           f"{stressed.total_return:.2%}", "> 0"))
 
         self.progress("parameter robustness")
-        shifts = self.parameter_robustness(chosen, oos_start, oos_end)
-        worst = min((r for _, _, r in shifts), default=None)
+        shifts = self.parameter_robustness(windows)
+        worst = min(shifts, key=lambda x: x[2], default=None)
         gates.append(Gate(f"profitable with every parameter moved {cfg.param_shift:.0%}",
-                          worst is not None and worst > 0, None if worst is None else f"worst {worst:.2%}", "> 0"))
+                          worst is not None and worst[2] > 0,
+                          "no parameters to move" if worst is None else f"worst {worst[2]:.2%} ({worst[0]} x{worst[1]:g})", "> 0"))
+        report.notes.append("parameters moved: " + (", ".join(sorted({n for n, _, _ in shifts})) or "none"))
 
         if open_holdout and holdout:
             self.registry.open_holdout(self.cls.id, self.cls.version)

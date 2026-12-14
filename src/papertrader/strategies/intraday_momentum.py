@@ -23,6 +23,10 @@ class IntradayMomentum(Strategy):
     def default_params(cls):
         return {"first_min": 30, "entry_minute": 354, "threshold": 0.0, "stop_pct": 0.005}
 
+    @classmethod
+    def param_bounds(cls):
+        return {"first_min": (5, 120), "entry_minute": (14, 358), "stop_pct": (0.001, 0.05)}
+
     def on_bar(self, ctx: StrategyContext) -> list[Signal]:
         p = self.params
         if ctx.minute != p["entry_minute"]:

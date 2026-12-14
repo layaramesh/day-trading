@@ -90,6 +90,11 @@ class Strategy(ABC):
     def default_params(cls) -> dict[str, Any]:
         return {}
 
+    @classmethod
+    def param_bounds(cls) -> dict[str, tuple[float, float]]:
+        """Allowed range per parameter. Robustness shifts are clipped to it."""
+        return {}
+
     def on_session_start(self, session: Session) -> None:
         """Reset any per-day state."""
 

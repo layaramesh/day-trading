@@ -148,3 +148,42 @@ def test_validator_rejects_a_strategy_on_pure_noise(tmp_path):
 def test_cli_grid_parsing():
     from papertrader.research.cli import _parse_grid
     assert _parse_grid(["target_r=1,2.5", "stop=mid,low"]) == {"target_r": [1, 2.5], "stop": ["mid", "low"]}
+
+
+# ---------------------------------------------------------------- harness fixes found on real data
+def _validator(cls_id, tmp_path, **cfg):
+    cal = synth.calendar(dt.date(2025, 1, 6), dt.date(2025, 2, 28))
+    frames = synth.random_walk(cal, seed=2)
+    return Validator(STRATEGIES[cls_id], ["AAA"], frames, cal, registry=Registry(tmp_path / "r.sqlite3"),
+                     data_hash="x", config=ValidationConfig(**cfg))
+
+
+def test_whole_number_from_cli_still_shifts_as_float(tmp_path):
+    v = _validator("orb", tmp_path)
+    assert v.shifted_values("target_r", 1) == [(0.8, pytest.approx(0.8)), (1.2, pytest.approx(1.2))]
+
+
+def test_integer_params_move_at_least_one(tmp_path):
+    v = _validator("orb", tmp_path)
+    assert [x for _, x in v.shifted_values("range_min", 6)] == [5, 7]
+    assert v.shifted_values("range_min", 5) == [(1.2, 6)]  # 4 is below the bound, so only the upward shift runs
+    assert [x for _, x in v.shifted_values("range_min", 15)] == [12, 18]
+
+
+def test_shifts_stay_inside_entry_window(tmp_path):
+    v = _validator("intraday_momentum", tmp_path)
+    assert v.shifted_values("entry_minute", 354) == [(0.8, 283), (1.2, 358)]
+    g = _validator("gap_continuation", tmp_path)
+    assert g.shifted_values("signal_minute", 15) == [(0.8, 14), (1.2, 18)]
+    assert g.shifted_values("signal_minute", 14) == [(1.2, 17)]  # the clipped-back shift is skipped
+
+
+def test_too_few_random_samples_cannot_pass(tmp_path):
+    cal = synth.calendar(dt.date(2024, 7, 1), dt.date(2025, 6, 30))
+    frames = synth.random_walk(cal, seed=21, vol=0.0012)
+    cfg = ValidationConfig(holdout_months=2, wf_train_sessions=40, wf_test_sessions=40, min_oos_trades=30, random_samples=3)
+    v = Validator(STRATEGIES["orb"], ["AAA"], frames, cal, registry=Registry(tmp_path / "r.sqlite3"), data_hash="x", config=cfg)
+    report = v.run(cal.sessions[0].date, cal.sessions[-1].date)
+    gate = next(g for g in report.gates if "random entry" in g.name)
+    assert gate.passed is False and "only 3 samples" in str(gate.value)
+    assert any("parameters moved" in n and "target_r" in n for n in report.notes)
